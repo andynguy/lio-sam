@@ -4,6 +4,7 @@
 
 #include <tf2/exceptions.h>
 #include "tf2_eigen/tf2_eigen.hpp"
+#include "lio_sam/MathUtils.h"
 
 namespace
 {
@@ -41,71 +42,89 @@ struct CloudRotationCorrection
     double t0, t1;
     std::vector<ImuRotationKnot> rot_knots_;
     std::deque<sensor_msgs::msg::Imu::SharedPtr> imu_frames_;
+    Eigen::Matrix3d R_LI;
 
     // wrap this around a lock mutex when processing!
     void initialize(double t_start,
                     double t_end,
+                    const Eigen::Isometry3d& T_LI,
                     std::deque<sensor_msgs::msg::Imu::SharedPtr>& imu_buffer)
     {
+        rot_knots_.clear();
+        rot_knots_.reserve(imu_buffer.size());
+        // initialize
         t0 = t_start;
         t1 = t_end;
+        R_LI = T_LI.rotation(); // grabbing rotation from extrinsic
         // TODO replace this copy with a binary search for the correct indexes 
         //imu_frames_ = imu_buffer;
-        auto start_it = std::lower_bound(
+        auto start_it = std::upper_bound(
             imu_buffer.begin(), imu_buffer.end(), t0,
-            [](const sensor_msgs::msg::Imu::SharedPtr& msg, const double& time)
+            [](double time, const sensor_msgs::msg::Imu::SharedPtr& msg)
             {
-                return rclcpp::Time(msg->header.stamp).seconds() <= time;
+                return time < rclcpp::Time(msg->header.stamp).seconds();
             }
         );
         auto end_it = std::lower_bound(
             imu_buffer.begin(), imu_buffer.end(), t1,
-            [](const double& time, const sensor_msgs::msg::Imu::SharedPtr& msg)
+            [](const sensor_msgs::msg::Imu::SharedPtr& msg, double time)
             {
-                return rclcpp::Time(msg->header.stamp).seconds() >= time;
+                return rclcpp::Time(msg->header.stamp).seconds() < time;
             }
         );
-       imu_frames_ = imu_buffer(start_it, end_it); 
+        if (start_it != imu_buffer.begin()) start_it = std::prev(start_it);
+        if (end_it != imu_buffer.end()) end_it = std::next(end_it);
+        imu_frames_.assign(start_it, end_it);
+        
     }
-    // QUESTION: Is method 1 and method 2 the same in terms of complexity?
-        // Method 1: popping each end until its the right range of imu frames from [t0, t1]
-        // Method 2: binary search for the correct index, then popping each end until we get there
-        // we have to copy the frame anyways, so maybe if we dont copy directly and modify the buffer directly, we use method 2
-        // method 3: no copying and we just read straight from the imu_buffer as we add rotation bins to vector<ImuRotationKnot>
-            // cons: we are mutex locking a lot here
-            // instead maybe copy the whole imu buffer, and then just add- imuRotationknots until we hit t1?
-        // NOTE: maybe dont lock mutex when reading, and just copy it so we dont lose imu samples
-
-
-    // 1) copy buffer
-    // 2) find starting index pertaining to t0 (start of point cloud scan);
-    // 3) for every lidar frame after starting index, add a ImuRotationKnot
-        // this will generate a R = R_prev * exp(w * dt) for every knot / time bin
-    // 4) loop through entire point cloud and apply rotation by seeing which time bin it belongs to (maybe this is the binary search part)
-
-
 
     // vector is assumed to be time ordered since there is a rejection of out of order time sampled imu frames
     // CONSIDER adding the imu sample msg directly instead
-    void add(double t, Eigen::Vector3d& w_I)
+    void add(double t_I, const Eigen::Vector3d& w_I)
     {
         // transform w_imu imu frame into w_L lidar frame
-        Eigen::Vector3d w_L = T_LI * w_I;
-        ImuRotationKnot irk{t, w_L, Eigen::Matrix3d::Identity()};
+        Eigen::Vector3d w_L = R_LI * w_I;
+        ImuRotationKnot irk{t0, w_L, Eigen::Matrix3d::Identity()};
         if (!rot_knots_.empty())
         {
             // create R value from current w_L
-            double dt = t - rot_knots_.back().time;
+            double dt = t_I - rot_knots_.back().time;
             Eigen::Matrix3d R_prev = rot_knots_.back().R;
             
-            irk.R = R_prev * expSO3(w_L * dt);
+            irk.R = R_prev * utils::expSO3(w_L * dt);
+            irk.time = t_I;
         }
         rot_knots_.push_back(irk);
     }
-
-    void createTimeBins()
+    void generateCorrectionFrames()
     {
-        
+        for (const sensor_msgs::msg::Imu::SharedPtr& msg: imu_frames_)
+        {
+            Eigen::Vector3d w_I;
+            tf2::fromMsg(msg->angular_velocity, w_I);
+            double time = rclcpp::Time(msg->header.stamp).seconds();
+            add(time, w_I);
+        }
+    }
+    void correctCloudPoints(pcl::PointCloud<PointXYZIRT>& cloud)
+    {
+        for (PointXYZIRT& point: cloud)
+        {
+            Eigen::Vector3d p = point.getVector3fMap().cast<double>();
+            // search Rotational Knots to see what time bin this point belongs to
+            auto it = std::lower_bound(
+                rot_knots_.begin(), rot_knots_.end(), point.time,
+                [](const ImuRotationKnot& knot, double time)
+                {
+                    return knot.time < time;
+                }
+            );
+
+            ImuRotationKnot& knot = *it;
+            ImuRotationKnot& next_knot = std::next(it);
+            point.getVector3fMap() = (knot.R * utils::expSO3(next_knot.w * (point.time - knot.time))).cast<float>();
+        }
+
     }
 
     
