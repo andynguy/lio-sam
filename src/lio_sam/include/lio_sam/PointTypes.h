@@ -16,4 +16,4 @@ struct PointXYZIRT
 // or pcl::fromROSMsg leaves that member unset and prints "Failed to find match for field".
 POINT_CLOUD_REGISTER_POINT_STRUCT(PointXYZIRT,
     (float, x, x)(float, y, y)(float, z, z)(float, intensity, intensity)
-    (std::uint16_t, ring, ring)(float, time, time))
+    (std::uint16_t, ring, ring)(float, time, time)) // NOTE: time is actually delta time, instead of absolute time

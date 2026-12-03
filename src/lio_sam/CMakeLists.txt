@@ -1,10 +1,10 @@
 cmake_minimum_required(VERSION 3.8)
 project(lio_sam)
 
+set(CMAKE_CXX_STANDARD 20)
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
-
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
@@ -70,6 +70,9 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_math_utils test/test_math_utils.cpp)
   target_link_libraries(test_math_utils lio_sam_utils)
+  # gtest_vendor uses uintptr_t without <cstdint>, which GCC 13+ no longer pulls in transitively.
+  target_compile_options(gtest PRIVATE -include cstdint)
+  target_compile_options(gtest_main PRIVATE -include cstdint)
 endif()
 
 ament_package()

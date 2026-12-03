@@ -1,5 +1,6 @@
 #include "lio_sam/CloudProcessor.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include <tf2/exceptions.h>
@@ -38,7 +39,7 @@ struct CloudRotationCorrection
         Eigen::Vector3d w{Eigen::Vector3d::Zero()};
         Eigen::Matrix3d R{Eigen::Matrix3d::Identity()}; // R_t0_ti, rotation relative to time at start of lidar cloud scan
     };
-    // refers to start/end of cloud scan
+    // refers to start/end of cloud scan in absolute time
     double t0, t1;
     std::vector<ImuRotationKnot> rot_knots_;
     std::deque<sensor_msgs::msg::Imu::SharedPtr> imu_frames_;
@@ -56,8 +57,6 @@ struct CloudRotationCorrection
         t0 = t_start;
         t1 = t_end;
         R_LI = T_LI.rotation(); // grabbing rotation from extrinsic
-        // TODO replace this copy with a binary search for the correct indexes 
-        //imu_frames_ = imu_buffer;
         auto start_it = std::upper_bound(
             imu_buffer.begin(), imu_buffer.end(), t0,
             [](double time, const sensor_msgs::msg::Imu::SharedPtr& msg)
@@ -108,21 +107,33 @@ struct CloudRotationCorrection
     }
     void correctCloudPoints(pcl::PointCloud<PointXYZIRT>& cloud)
     {
+        // NOTE: point.time is actually delta time
         for (PointXYZIRT& point: cloud)
         {
             Eigen::Vector3d p = point.getVector3fMap().cast<double>();
             // search Rotational Knots to see what time bin this point belongs to
-            auto it = std::lower_bound(
-                rot_knots_.begin(), rot_knots_.end(), point.time,
-                [](const ImuRotationKnot& knot, double time)
+            auto it = std::upper_bound(
+                rot_knots_.begin(), rot_knots_.end(), t0 + point.time,
+                [](double cloud_time, const ImuRotationKnot& knot)
                 {
-                    return knot.time < time;
+                    return knot.time < cloud_time;
                 }
             );
 
-            ImuRotationKnot& knot = *it;
-            ImuRotationKnot& next_knot = std::next(it);
-            point.getVector3fMap() = (knot.R * utils::expSO3(next_knot.w * (point.time - knot.time))).cast<float>();
+            if (it == rot_knots_.begin())
+            {
+                RCLCPP_WARN(rclcpp::get_logger("cloud_processor"), 
+                           "Cloud point at (%f, %f, %f) at time %f, does not belong to a ImuRotationKnot correction frame",
+                            point.x, point.y, point.z, t0 + point.time);
+                continue;
+            }
+
+            // This is the starting rotation 
+            Eigen::Matrix3d R_i = std::prev(it)->R;
+            // Acting angular velocity 
+            Eigen::Vector3d w = it->w;
+            // R_new = R_i * exp(w * dt)
+            point.getVector3fMap() = (R_i * utils::expSO3(w * point.time) * p).cast<float>();
         }
 
     }
@@ -192,7 +203,8 @@ bool CloudProcessor::cacheCloud(const sensor_msgs::msg::PointCloud2::SharedPtr c
         return false;
     }
     double time_start = rclcpp::Time(current_cloud_header_.stamp).seconds();
-    double time_end = time_start + lidar_cloud_.points.back().time;
+    auto latest_cloud_point = std::ranges::max_element(lidar_cloud_.points, {}, &PointXYZIRT::time);
+    double time_end = time_start + latest_cloud_point.time;
     if (!imuCovers(time_start, time_end))
     {    
         RCLCPP_WARN(get_logger(), "WARNING: Dropped lidar cloud scan because imu does not cover full scan!");
