@@ -5,141 +5,15 @@
 
 #include <tf2/exceptions.h>
 #include "tf2_eigen/tf2_eigen.hpp"
+#include "lio_sam/CloudRotationCorrection.h"
 #include "lio_sam/MathUtils.h"
 
 namespace
 {
 constexpr char kImuFrame[] = "imu_link";
 constexpr char kLidarFrame[] = "velo_link";
-
-    // ADDING DESKEW PLAN
-    // NOTE: ROTATION ONLY DESKEWING, THINK ABOUT TRANSLATION CORRECTION LATER
-    // grab imu samples from t0 and t1 (time of cloud scans)
-    // struct CloudRotationCorrection
-    // double t0, t1
-    // generateCorrection(double t0, double t1) consumes IMU frames and pops them out
-    // Create vector<ImuRotationKnot>
-        // ImuRotationKnot will have dt (from last ImuRotationKnot or IMU frame), angular velocity (w), R from start of cloud scan
-        // add(w) will add a ImuRotationKnot and calculate a new R at that point
-        // CONSIDER storing as a quaternion, and then normalizing it so that R stays on SO(3)
-    
-    // for each point in cloud
-        // assuming theres an associated Ri for every ti (IMU frame time)
-        // if cloud point has time t and is within [ti, tj]
-        // Rt = Ri exp(w^hat * (t - ti))
-        // then p_deskewed = R_t * p_raw
 }  // namespace
 
-struct CloudRotationCorrection
-{
-    // rotation in LIDAR frame
-    struct ImuRotationKnot
-    {
-        double time;
-        Eigen::Vector3d w{Eigen::Vector3d::Zero()};
-        Eigen::Matrix3d R{Eigen::Matrix3d::Identity()}; // R_t0_ti, rotation relative to time at start of lidar cloud scan
-    };
-    // refers to start/end of cloud scan in absolute time
-    double t0, t1;
-    std::vector<ImuRotationKnot> rot_knots_;
-    std::deque<sensor_msgs::msg::Imu::SharedPtr> imu_frames_;
-    Eigen::Matrix3d R_LI;
-
-    // wrap this around a lock mutex when processing!
-    void initialize(double t_start,
-                    double t_end,
-                    const Eigen::Isometry3d& T_LI,
-                    std::deque<sensor_msgs::msg::Imu::SharedPtr>& imu_buffer)
-    {
-        rot_knots_.clear();
-        rot_knots_.reserve(imu_buffer.size());
-        // initialize
-        t0 = t_start;
-        t1 = t_end;
-        R_LI = T_LI.rotation(); // grabbing rotation from extrinsic
-        auto start_it = std::upper_bound(
-            imu_buffer.begin(), imu_buffer.end(), t0,
-            [](double time, const sensor_msgs::msg::Imu::SharedPtr& msg)
-            {
-                return time < rclcpp::Time(msg->header.stamp).seconds();
-            }
-        );
-        auto end_it = std::lower_bound(
-            imu_buffer.begin(), imu_buffer.end(), t1,
-            [](const sensor_msgs::msg::Imu::SharedPtr& msg, double time)
-            {
-                return rclcpp::Time(msg->header.stamp).seconds() < time;
-            }
-        );
-        if (start_it != imu_buffer.begin()) start_it = std::prev(start_it);
-        if (end_it != imu_buffer.end()) end_it = std::next(end_it);
-        imu_frames_.assign(start_it, end_it);
-        
-    }
-
-    // vector is assumed to be time ordered since there is a rejection of out of order time sampled imu frames
-    // CONSIDER adding the imu sample msg directly instead
-    void add(double t_I, const Eigen::Vector3d& w_I)
-    {
-        // transform w_imu imu frame into w_L lidar frame
-        Eigen::Vector3d w_L = R_LI * w_I;
-        ImuRotationKnot irk{t0, w_L, Eigen::Matrix3d::Identity()};
-        if (!rot_knots_.empty())
-        {
-            // create R value from current w_L
-            double dt = t_I - rot_knots_.back().time;
-            Eigen::Matrix3d R_prev = rot_knots_.back().R;
-            
-            irk.R = R_prev * utils::expSO3(w_L * dt);
-            irk.time = t_I;
-        }
-        rot_knots_.push_back(irk);
-    }
-    void generateCorrectionFrames()
-    {
-        for (const sensor_msgs::msg::Imu::SharedPtr& msg: imu_frames_)
-        {
-            Eigen::Vector3d w_I;
-            tf2::fromMsg(msg->angular_velocity, w_I);
-            double time = rclcpp::Time(msg->header.stamp).seconds();
-            add(time, w_I);
-        }
-    }
-    void correctCloudPoints(pcl::PointCloud<PointXYZIRT>& cloud)
-    {
-        // NOTE: point.time is actually delta time
-        for (PointXYZIRT& point: cloud)
-        {
-            Eigen::Vector3d p = point.getVector3fMap().cast<double>();
-            // search Rotational Knots to see what time bin this point belongs to
-            auto it = std::upper_bound(
-                rot_knots_.begin(), rot_knots_.end(), t0 + point.time,
-                [](double cloud_time, const ImuRotationKnot& knot)
-                {
-                    return knot.time < cloud_time;
-                }
-            );
-
-            if (it == rot_knots_.begin())
-            {
-                RCLCPP_WARN(rclcpp::get_logger("cloud_processor"), 
-                           "Cloud point at (%f, %f, %f) at time %f, does not belong to a ImuRotationKnot correction frame",
-                            point.x, point.y, point.z, t0 + point.time);
-                continue;
-            }
-
-            // This is the starting rotation 
-            Eigen::Matrix3d R_i = std::prev(it)->R;
-            // Acting angular velocity 
-            Eigen::Vector3d w = it->w;
-            // R_new = R_i * exp(w * dt)
-            point.getVector3fMap() = (R_i * utils::expSO3(w * point.time) * p).cast<float>();
-        }
-
-    }
-
-    
-};
 
 CloudProcessor::CloudProcessor() : Node("cloud_processor")
 {
@@ -148,6 +22,8 @@ CloudProcessor::CloudProcessor() : Node("cloud_processor")
 
     // Raw cloud after the PCL round trip (step 2), for comparing against the deskewed cloud.
     raw_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("/deskew/cloud_raw", 5);
+    // Deskewed cloud
+    deskew_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("/deskew/cloud_deskewed", 5);
 
     // Reliable rather than SensorDataQoS (best effort): a 2.7 MB cloud is split into many
     // network fragments, and with best effort losing one fragment drops the whole scan.
@@ -202,10 +78,10 @@ bool CloudProcessor::cacheCloud(const sensor_msgs::msg::PointCloud2::SharedPtr c
         RCLCPP_WARN(get_logger(), "WARNING: Dropped lidar cloud scan because of empty cloud!");
         return false;
     }
-    double time_start = rclcpp::Time(current_cloud_header_.stamp).seconds();
+    current_cloud_t_start_ = rclcpp::Time(current_cloud_header_.stamp).seconds();
     auto latest_cloud_point = std::ranges::max_element(lidar_cloud_.points, {}, &PointXYZIRT::time);
-    double time_end = time_start + latest_cloud_point.time;
-    if (!imuCovers(time_start, time_end))
+    current_cloud_t_end_ = current_cloud_t_start_ + latest_cloud_point->time;
+    if (!imuCovers(current_cloud_t_start_, current_cloud_t_end_))
     {    
         RCLCPP_WARN(get_logger(), "WARNING: Dropped lidar cloud scan because imu does not cover full scan!");
         return false;
@@ -229,12 +105,32 @@ void CloudProcessor::processCloud(const sensor_msgs::msg::PointCloud2::SharedPtr
     // If IMU does not cover the scan, then drop the scan.
     if (!cacheCloud(msg))
         return;
-    // convert back
+    // convert back and publish raw cloud
     sensor_msgs::msg::PointCloud2 ros_out_msg;
     pcl::toROSMsg(lidar_cloud_, ros_out_msg);
     ros_out_msg.header = current_cloud_header_;
     raw_pub_->publish(ros_out_msg);
+
+    // Deskew cloud
+    CloudRotationCorrection crc;
+    std::unique_lock<std::mutex> lock(imu_mutex_);
+    crc.initialize(current_cloud_t_start_,
+                   current_cloud_t_end_,
+                   T_LI_,
+                   imu_buffer_);
+    lock.unlock();
+    crc.generateCorrectionFrames();
+    crc.correctCloudPoints(lidar_cloud_);
+    sensor_msgs::msg::PointCloud2 deskewed_cloud_msg;
+    pcl::toROSMsg(lidar_cloud_, deskewed_cloud_msg);
+    deskewed_cloud_msg.header = current_cloud_header_;
+    deskew_pub_->publish(deskewed_cloud_msg);
+
     RCLCPP_DEBUG(get_logger(), "Got point cloud: %u points", lidar_cloud_.width * lidar_cloud_.height);
+    // clean up imu buffer
+    lock.lock();
+    while(imu_buffer_.size() >= 2 && rclcpp::Time(imu_buffer_.front()->header.stamp).seconds() < current_cloud_t_start_)
+        imu_buffer_.pop_front();
 }
 
 void CloudProcessor::storeImu(const sensor_msgs::msg::Imu::SharedPtr msg)
@@ -253,25 +149,3 @@ void CloudProcessor::storeImu(const sensor_msgs::msg::Imu::SharedPtr msg)
 }
 
 void CloudProcessor::createRangeImage() {}
-// Step 10: project the deskewed cloud onto the 64 x 2000 range image.
-
-// use for after new lidar scan comes in
-void CloudProcessor::preintegrateImu(const rclcpp::Time& start, const rclcpp::Time& end)
-{
-    // UNFINISHED, maybe do this for two frames
-    //LOCK mutex copy imu vector here
-
-    std::deque<sensor_msgs::msg::Imu::SharedPtr> bufferCopy;
-    {
-        std::lock_guard<std::mutex> lock(imu_mutex_);
-        for (sensor_msgs::msg::Imu::SharedPtr imuReading : imu_buffer_)
-        {
-            rclcpp::Time imuTime = rclcpp::Time(imuReading->header.stamp);
-            if (imuTime < start)
-                continue;
-            if (imuTime > end)
-                break;
-            bufferCopy.push_back(imuReading);
-        }
-    }
-}

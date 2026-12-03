@@ -31,21 +31,23 @@ private:
     bool imuCovers(double t0, double t1);
     bool loadExtrinsic();
     void createRangeImage();
-    void preintegrateImu(const rclcpp::Time& start, const rclcpp::Time& end);
     bool cacheCloud(const sensor_msgs::msg::PointCloud2::SharedPtr cloud);
 
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr raw_pub_;  // /deskew/cloud_raw
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr deskew_pub_;
 
-    std::mutex imu_mutex_;
-    std::deque<sensor_msgs::msg::Imu::SharedPtr> imu_buffer_;
+    // Cloud
     std::deque<sensor_msgs::msg::PointCloud2::SharedPtr> cloud_msg_queue_;
     pcl::PointCloud<PointXYZIRT> lidar_cloud_;
     sensor_msgs::msg::PointCloud2::SharedPtr current_cloud_msg_;
     std_msgs::msg::Header current_cloud_header_;
+    double current_cloud_t_start_;
+    double current_cloud_t_end_;
     
-
+    std::mutex imu_mutex_;
+    std::deque<sensor_msgs::msg::Imu::SharedPtr> imu_buffer_;
     // IMU -> lidar extrinsic, read once from /tf_static.
     std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
     std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
